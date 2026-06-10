@@ -3,7 +3,7 @@
  * CONTROLE TRAFFIC RIDER  -  v1 + SMP (multicore)
  * ----------------------------------------------------------------------------
  * Raspberry Pi Pico 2 (RP2350) + FreeRTOS em modo SMP (2 cores).
- * MPU6050 (I2C) + 4 botoes (IRQ) + LED RGB (status) + USB-CDC (datagrama).
+ * MPU6050 (I2C) + 4 botoes (IRQ) + LED status + audio buzina (PWM) + USB-CDC (datagrama).
  *
  * Estrutura RTOS (sem variaveis globais de estado; toda comunicacao por
  * fila/semaforo):
@@ -12,7 +12,7 @@
  *                                                                        +-> uart_task --USB--> PC
  *   4 botoes --IRQ--> btn_isr --xSemBtn--> button_task --xQueueButtons--/
  *
- *   stdio_usb_connected() --(polling)--> led_task --PWM--> LED RGB
+ *   stdio_usb_connected() --(polling)--> led_task --GPIO--> LED status
  *
  * SMP - afinidade de core (igual a logica do lab de RTOS):
  *   Core 0: imu, button, uart, led   -> pipeline de I/O, baixa latencia
@@ -43,9 +43,14 @@
 #include "hardware/gpio.h"
 #include "hardware/i2c.h"
 #include "hardware/pwm.h"
+#include "hardware/irq.h"
+#include "hardware/clocks.h"
 #include "mpu6050.h"
 
+#include "buzina.h"
+
 #include "Fusion.h"
+#include <math.h>
 
 // ============================================================================
 // HARDWARE
@@ -55,23 +60,26 @@
 #define I2C_SCL_GPIO   5
 #define I2C_BAUD       (400 * 1000)
 
-#define LED_R_PIN      16
-#define LED_G_PIN      17
-#define LED_B_PIN      18
-#define PWM_WRAP       255
-#define COMMON_ANODE   0     // 1 = LED RGB de anodo comum (inverte os niveis)
+// LED unico de status (digital): aceso = USB ok, piscando = sem PC,
+// 3 piscadas rapidas = calibrou. (GP17 e' o audio e divide o slice de PWM
+// com o GP16, entao o LED NAO pode ser PWM - fica em GPIO digital.)
+#define LED_PIN        16
+
+// Audio (buzina) por PWM + IRQ, mesmo esquema do lab de audio.
+#define AUDIO_PIN        17
+#define AUDIO_PWM_WRAP   250   // amostras 0..250 (formato do lab)
 
 // Botoes: ativos em nivel BAIXO (pull-up interno). Pressionado => gpio_get==0.
-#define BTN_ACCEL_PIN  6
-#define BTN_BRAKE_PIN  7
-#define BTN_HORN_PIN   8
-#define BTN_PAUSE_PIN  9
+#define BTN_ACCEL_PIN  15
+#define BTN_BRAKE_PIN  14
+#define BTN_HORN_PIN   12
+#define BTN_CALIB_PIN  13    // calibrar: zera inclinacao (roll) e altura
 
 // Pinos de instrumentacao para o Saleae (lab RTOS).
-#define IMU_TASK_PIN     10
-#define FUSION_TASK_PIN  11
-#define LED_TASK_PIN     12
-#define UART_TASK_PIN    13
+#define IMU_TASK_PIN     6
+#define FUSION_TASK_PIN  7
+#define LED_TASK_PIN     8
+#define UART_TASK_PIN    9
 
 // ============================================================================
 // INSTRUMENTACAO DE STACK
@@ -98,11 +106,11 @@
 #define AXIS_BUTTONS   1     // canal 1: bitmask de botoes/gestos
 
 // Bits do canal 1 (devem casar com o script Python).
+// Bit 3 (antigo pause) ficou livre: o botao de calibrar e LOCAL, nao vai pro PC.
 #define BIT_ACCEL    0   // -> tecla UP
 #define BIT_BRAKE    1   // -> tecla DOWN
-#define BIT_HORN     2   // -> tecla H
-#define BIT_PAUSE    3   // -> tecla P
-#define BIT_WHEELIE  4   // -> tecla Y (reservado p/ gesto via IA - fase futura)
+#define BIT_HORN     2   // -> tecla H (audio/buzina)
+#define BIT_WHEELIE  4   // -> wheelie por ALTURA (sobe >30cm da calibracao)
 
 // ============================================================================
 // ESTERCAMENTO (roll do IMU)
@@ -111,6 +119,20 @@
 #define STEER_LIMIT      255
 #define STEER_DEADZONE   8
 #define STEER_INVERT     0     // 1 inverte o sentido se virar pro lado errado
+
+// ============================================================================
+// ALTURA / WHEELIE (integracao dupla da aceleracao vertical, frame da Terra)
+//   - Calibrar zera velocidade e altura (e o offset de roll).
+//   - Integracao de acelerometro DERIVA: o leak + ZUPT seguram o erro por
+//     alguns segundos, suficiente p/ o gesto (levantar/segurar/baixar).
+//     Recalibre com o controle PARADO sempre que o wheelie "grudar".
+// ============================================================================
+#define WHEELIE_ON_M     0.30f   // subiu mais de 30 cm  -> empinando
+#define WHEELIE_OFF_M    0.28f   // 2 cm de histerese p/ nao tremer no limiar
+#define GRAVITY_MS2      9.80665f
+#define VEL_LEAK         0.995f  // vazamento da velocidade (contem drift)
+#define ZUPT_ACC_G       0.04f   // |acel terra| < 0.04g => considera parado
+#define ZUPT_VEL_DECAY   0.90f   // e amortece a velocidade rapidamente
 
 // ============================================================================
 // PERIODOS (multiplos de 10ms; tick = 100 Hz)
@@ -135,7 +157,10 @@ typedef struct mpu_data {
 static QueueHandle_t     xQueueMPU;       // imu_task    -> fusion_task
 static QueueHandle_t     xQueueSteer;     // fusion_task  -> uart_task  (mailbox)
 static QueueHandle_t     xQueueButtons;   // button_task  -> uart_task  (mailbox)
+static QueueHandle_t     xQueueWheelie;   // fusion_task  -> uart_task  (mailbox)
+static QueueHandle_t     xQueueLedEvent;  // fusion_task  -> led_task   (mailbox)
 static SemaphoreHandle_t xSemaphoreBtn;   // ISR          -> button_task
+static SemaphoreHandle_t xSemaphoreCalib; // button_task  -> fusion_task
 
 // ============================================================================
 // HELPERS
@@ -171,29 +196,66 @@ static void mpu6050_read_raw(int16_t accel[3], int16_t gyro[3], int16_t *temp) {
         gyro[i] = (int16_t)((buffer[8 + i * 2] << 8) | buffer[8 + (i * 2) + 1]);
 }
 
-static void pwm_setup_pin(uint pin) {
-    gpio_set_function(pin, GPIO_FUNC_PWM);
-    uint slice = pwm_gpio_to_slice_num(pin);
-    pwm_set_wrap(slice, PWM_WRAP);
-    pwm_set_gpio_level(pin, 0);
-    pwm_set_enabled(slice, true);
-}
-
-static void rgb_set(uint8_t r, uint8_t g, uint8_t b) {
-#if COMMON_ANODE
-    r = PWM_WRAP - r; g = PWM_WRAP - g; b = PWM_WRAP - b;
-#endif
-    pwm_set_gpio_level(LED_R_PIN, r);
-    pwm_set_gpio_level(LED_G_PIN, g);
-    pwm_set_gpio_level(LED_B_PIN, b);
-}
-
 // 1 datagrama: SYNC, AXIS, LSB, MSB  (mesmo formato do main.py do mouse).
 static void send_datagram(uint8_t axis, int16_t value) {
     putchar_raw(SYNC_BYTE);
     putchar_raw(axis);
     putchar_raw((uint8_t)(value & 0xFF));          // VAL_0 (LSB)
     putchar_raw((uint8_t)((value >> 8) & 0xFF));   // VAL_1 (MSB)
+}
+
+// ============================================================================
+// DRIVER DE AUDIO (buzina) - mesmo esquema do lab de audio (PWM_IRQ_WRAP).
+//   Estado abaixo e' DO DRIVER (ISR de hardware <-> driver), nao e' estado de
+//   aplicacao entre tasks: a ISR roda a ~88 kHz, fila/semaforo aqui nao cabe.
+//   A unica interface p/ as tasks e' audio_horn_set().
+// ============================================================================
+static volatile bool     audio_horn_on = false;
+static volatile uint32_t audio_pos     = 0;
+
+static void pwm_audio_irq_handler(void) {
+    pwm_clear_irq(pwm_gpio_to_slice_num(AUDIO_PIN));
+
+    if (!audio_horn_on) {
+        pwm_set_gpio_level(AUDIO_PIN, 0);
+        audio_pos = 0;
+        return;
+    }
+    // repete cada amostra 8 ciclos (>>3), igual ao lab
+    pwm_set_gpio_level(AUDIO_PIN, BUZINA_DATA[audio_pos >> 3]);
+    audio_pos++;
+    if (audio_pos >= ((uint32_t)BUZINA_DATA_LENGTH << 3))
+        audio_pos = 0;   // LOOP continuo enquanto a buzina estiver pressionada
+}
+
+static void audio_init(void) {
+    gpio_set_function(AUDIO_PIN, GPIO_FUNC_PWM);
+    uint slice = pwm_gpio_to_slice_num(AUDIO_PIN);
+
+    pwm_clear_irq(slice);
+    pwm_set_irq_enabled(slice, true);
+    irq_set_exclusive_handler(PWM_IRQ_WRAP, pwm_audio_irq_handler);
+    irq_set_enabled(PWM_IRQ_WRAP, true);
+
+    // NAO usamos set_sys_clock_khz(176 MHz) como no lab: mudar o clock depois
+    // do FreeRTOS configurado quebraria o tick (configCPU_CLOCK_HZ) e o baud
+    // do I2C. Em vez disso, o clkdiv e' calculado p/ o clock REAL do sistema:
+    //   taxa de IRQ desejada = 8 * sample_rate (cada amostra repete 8x)
+    float div = (float)clock_get_hz(clk_sys) /
+                ((float)(AUDIO_PWM_WRAP + 1) * (float)(BUZINA_SAMPLE_RATE * 8));
+
+    pwm_config config = pwm_get_default_config();
+    pwm_config_set_clkdiv(&config, div);
+    pwm_config_set_wrap(&config, AUDIO_PWM_WRAP);
+    pwm_init(slice, &config, true);
+
+    pwm_set_gpio_level(AUDIO_PIN, 0);
+}
+
+// Chamada pela button_task: liga/desliga a buzina (toca enquanto pressionado).
+static void audio_horn_set(bool on) {
+    if (on && !audio_horn_on) audio_pos = 0;  // recomeca do inicio do sample
+    audio_horn_on = on;
 }
 
 // ============================================================================
@@ -244,6 +306,13 @@ void fusion_task(void *p) {
     uint64_t last_ts_us = 0;
     bool first_dt = true;
 
+    // Estado LOCAL da task (nao e global): calibracao e integracao de altura.
+    float   roll_offset  = 0.0f;
+    float   vel_z        = 0.0f;   // m/s
+    float   alt_z        = 0.0f;   // m, relativo ao ponto de calibracao
+    uint8_t wheelie      = 0;
+    uint8_t wheelie_last = 0xFF;   // forca 1o envio
+
     while (true) {
         if (xQueueReceive(xQueueMPU, &data, portMAX_DELAY)) {
             gpio_put(FUSION_TASK_PIN, 1);
@@ -267,7 +336,30 @@ void fusion_task(void *p) {
             FusionAhrsUpdateNoMagnetometer(&ahrs, gyro, accel, dt);
             FusionEuler e = FusionQuaternionToEuler(FusionAhrsGetQuaternion(&ahrs));
 
-            float roll = e.angle.roll;
+            // ---- ALTURA: acel linear no frame da Terra (gravidade removida) ----
+            FusionVector ea = FusionAhrsGetEarthAcceleration(&ahrs);  // em g
+            vel_z = vel_z * VEL_LEAK + (ea.axis.z * GRAVITY_MS2) * dt;
+            if (fabsf(ea.axis.z) < ZUPT_ACC_G) vel_z *= ZUPT_VEL_DECAY;  // ZUPT
+            alt_z += vel_z * dt;
+
+            // ---- CALIBRACAO (botao GP9): zera inclinacao e altura ----
+            if (xSemaphoreTake(xSemaphoreCalib, 0) == pdTRUE) {
+                roll_offset = e.angle.roll;
+                vel_z = 0.0f;
+                alt_z = 0.0f;
+                uint8_t evt = 1;
+                xQueueOverwrite(xQueueLedEvent, &evt);  // feedback azul no LED
+            }
+
+            // ---- WHEELIE por altura, com histerese ----
+            if      (alt_z > WHEELIE_ON_M)  wheelie = 1;
+            else if (alt_z < WHEELIE_OFF_M) wheelie = 0;
+            if (wheelie != wheelie_last) {
+                wheelie_last = wheelie;
+                xQueueOverwrite(xQueueWheelie, &wheelie);
+            }
+
+            float roll = e.angle.roll - roll_offset;
             int32_t steer = (int32_t)(roll / STEER_MAX_DEG * STEER_LIMIT);
 #if STEER_INVERT
             steer = -steer;
@@ -286,7 +378,8 @@ void fusion_task(void *p) {
 
 void button_task(void *p) {
     (void)p;
-    uint16_t last_mask = 0xFFFF;  // forca o 1o envio
+    uint16_t last_mask  = 0xFFFF;  // forca o 1o envio
+    bool     calib_last = false;
 
     while (true) {
         if (xSemaphoreTake(xSemaphoreBtn, portMAX_DELAY) == pdTRUE) {
@@ -296,7 +389,14 @@ void button_task(void *p) {
             if (!gpio_get(BTN_ACCEL_PIN)) mask |= (1u << BIT_ACCEL);
             if (!gpio_get(BTN_BRAKE_PIN)) mask |= (1u << BIT_BRAKE);
             if (!gpio_get(BTN_HORN_PIN))  mask |= (1u << BIT_HORN);
-            if (!gpio_get(BTN_PAUSE_PIN)) mask |= (1u << BIT_PAUSE);
+
+            // Buzina toca no proprio controle (audio PWM) enquanto pressionada.
+            audio_horn_set((mask >> BIT_HORN) & 1u);
+
+            // Calibrar e LOCAL: nao entra no mask, vira evento p/ fusion_task.
+            bool calib_now = !gpio_get(BTN_CALIB_PIN);
+            if (calib_now && !calib_last) xSemaphoreGive(xSemaphoreCalib);
+            calib_last = calib_now;
 
             if (mask != last_mask) {
                 last_mask = mask;
@@ -313,17 +413,21 @@ void uart_task(void *p) {
     TickType_t xLastWake = xTaskGetTickCount();
     const TickType_t xPeriod = pdMS_TO_TICKS(UART_PERIOD_MS);
 
-    int16_t  steer = 0;
-    uint16_t btns  = 0;
+    int16_t  steer   = 0;
+    uint16_t btns    = 0;
+    uint8_t  wheelie = 0;
 
     while (true) {
         gpio_put(UART_TASK_PIN, 1);
 
-        xQueuePeek(xQueueSteer,   &steer, 0);
-        xQueuePeek(xQueueButtons, &btns,  0);
+        xQueuePeek(xQueueSteer,   &steer,   0);
+        xQueuePeek(xQueueButtons, &btns,    0);
+        xQueuePeek(xQueueWheelie, &wheelie, 0);
+
+        uint16_t mask = btns | ((uint16_t)wheelie << BIT_WHEELIE);
 
         send_datagram(AXIS_STEER,   steer);
-        send_datagram(AXIS_BUTTONS, (int16_t)btns);
+        send_datagram(AXIS_BUTTONS, (int16_t)mask);
 
         gpio_put(UART_TASK_PIN, 0);
         vTaskDelayUntil(&xLastWake, xPeriod);
@@ -333,20 +437,37 @@ void uart_task(void *p) {
 void led_task(void *p) {
     (void)p;
     instrument_pin_init(LED_TASK_PIN);
-    pwm_setup_pin(LED_R_PIN);
-    pwm_setup_pin(LED_G_PIN);
-    pwm_setup_pin(LED_B_PIN);
+
+    gpio_init(LED_PIN);
+    gpio_set_dir(LED_PIN, GPIO_OUT);
+    gpio_put(LED_PIN, 0);
 
     const TickType_t xPeriod = pdMS_TO_TICKS(LED_PERIOD_MS);
+    bool blink = false;
 
     while (true) {
         gpio_put(LED_TASK_PIN, 1);
 
-        if (stdio_usb_connected()) rgb_set(0, 60, 0);   // verde = conectado
-        else                       rgb_set(60, 0, 0);   // vermelho = sem PC
+        // O receive com timeout substitui o vTaskDelay (mesmo periodo).
+        uint8_t evt;
+        if (xQueueReceive(xQueueLedEvent, &evt, xPeriod) == pdTRUE) {
+            // Calibrou: 3 piscadas rapidas.
+            gpio_put(LED_TASK_PIN, 0);
+            for (int i = 0; i < 3; i++) {
+                gpio_put(LED_PIN, 1); vTaskDelay(pdMS_TO_TICKS(80));
+                gpio_put(LED_PIN, 0); vTaskDelay(pdMS_TO_TICKS(80));
+            }
+            continue;
+        }
+
+        if (stdio_usb_connected()) {
+            gpio_put(LED_PIN, 1);          // aceso fixo = conectado
+        } else {
+            blink = !blink;                // pisca = sem PC
+            gpio_put(LED_PIN, blink);
+        }
 
         gpio_put(LED_TASK_PIN, 0);
-        vTaskDelay(xPeriod);
     }
 }
 
@@ -377,8 +498,11 @@ void stack_monitor_task(void *p) {
 int main() {
     stdio_init_all();
 
+    // Audio da buzina (PWM + IRQ no Core 0, configurado antes do scheduler).
+    audio_init();
+
     // Botoes: entrada com pull-up + IRQ nas duas bordas (press e release).
-    const uint btn_pins[] = {BTN_ACCEL_PIN, BTN_BRAKE_PIN, BTN_HORN_PIN, BTN_PAUSE_PIN};
+    const uint btn_pins[] = {BTN_ACCEL_PIN, BTN_BRAKE_PIN, BTN_HORN_PIN, BTN_CALIB_PIN};
     for (int i = 0; i < 4; i++) {
         gpio_init(btn_pins[i]);
         gpio_set_dir(btn_pins[i], GPIO_IN);
@@ -391,10 +515,13 @@ int main() {
             GPIO_IRQ_EDGE_FALL | GPIO_IRQ_EDGE_RISE, true);
 
     // Filas e semaforo.
-    xQueueMPU     = xQueueCreate(16, sizeof(mpu_data_t));
-    xQueueSteer   = xQueueCreate(1,  sizeof(int16_t));    // mailbox
-    xQueueButtons = xQueueCreate(1,  sizeof(uint16_t));   // mailbox
-    xSemaphoreBtn = xSemaphoreCreateBinary();
+    xQueueMPU      = xQueueCreate(16, sizeof(mpu_data_t));
+    xQueueSteer    = xQueueCreate(1,  sizeof(int16_t));    // mailbox
+    xQueueButtons  = xQueueCreate(1,  sizeof(uint16_t));   // mailbox
+    xQueueWheelie  = xQueueCreate(1,  sizeof(uint8_t));    // mailbox
+    xQueueLedEvent = xQueueCreate(1,  sizeof(uint8_t));    // mailbox
+    xSemaphoreBtn   = xSemaphoreCreateBinary();
+    xSemaphoreCalib = xSemaphoreCreateBinary();
 
     // Tasks.
     TaskHandle_t hImu, hFusion, hButton, hUart, hLed;

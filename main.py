@@ -6,9 +6,18 @@ mouse ele aperta/solta as teclas do jogo.
 
 Protocolo (4 bytes):  SYNC(0xFF)  AXIS  VAL_0(LSB)  VAL_1(MSB)
   AXIS 0 -> estercamento, valor com sinal em [-255, +255]
-  AXIS 1 -> bitmask: bit0 acel, bit1 freio, bit2 buzina, bit3 pause, bit4 wheelie
+  AXIS 1 -> bitmask: bit0 acel, bit1 freio, bit2 buzina, bit4 wheelie (altura)
+  (botao de calibrar e tratado localmente no firmware, nao aparece aqui)
 
-Dependencias: pyserial, pyautogui  (mesmas do lab).
+DIAGNOSTICO: rode pelo terminal (python main.py). Cada press/release de tecla
+e' impresso como "DOWN <tecla>" / "UP <tecla>".
+  - Aparece DOWN/UP no terminal mas nada acontece no Bloco de Notas/jogo
+       -> injecao de tecla bloqueada pelo Windows: rode o terminal/Python
+          como ADMINISTRADOR (se o jogo/navegador estiver elevado, um Python
+          comum nao consegue mandar tecla pra ele). Ou troque o BACKEND.
+  - NAO aparece DOWN/UP -> os frames de botao nao estao chegando (me avise).
+
+Dependencias: pyserial, pydirectinput (e/ou pyautogui).
 """
 
 import sys
@@ -16,9 +25,22 @@ import glob
 import threading
 
 import serial
-import pyautogui
-pyautogui.PAUSE = 0
-pyautogui.FAILSAFE = False
+
+# ---------------------------------------------------------------------------
+# BACKEND de teclado: 'pydirectinput' (scancodes reais, melhor p/ jogos)
+# ou 'pyautogui' (eventos sinteticos). Troque aqui pra testar os dois.
+# ---------------------------------------------------------------------------
+BACKEND = 'pydirectinput'
+VERBOSE = True            # imprime DOWN/UP no terminal
+
+if BACKEND == 'pydirectinput':
+    import pydirectinput as kb
+    kb.PAUSE = 0
+    kb.FAILSAFE = False
+else:
+    import pyautogui as kb
+    kb.PAUSE = 0
+    kb.FAILSAFE = False
 
 import tkinter as tk
 from tkinter import ttk
@@ -35,9 +57,10 @@ STEER_THRESHOLD = 60   # valor analogico acima disso -> vira a moto
 BIT_KEYS = {
     0: 'up',     # acelerar
     1: 'down',   # frear
-    2: 'h',      # buzina
-    3: 'p',      # pause
-    4: 'y',      # wheelie (gesto IA - fase futura)
+    2: 'h',      # buzina (audio)
+    # bit 3 livre (o botao de calibrar e local, nao chega ao PC)
+    4: 'y',      # wheelie por altura (foto do jogo: Cavalinho = Y).
+                 # OBS: se no seu jogo for F mesmo, troque 'y' -> 'f' aqui.
 }
 
 # Estado global das teclas (so press/release na mudanca).
@@ -51,22 +74,26 @@ def key_set(key, want_down):
     with _lock:
         is_down = key in _pressed
         if want_down and not is_down:
-            pyautogui.keyDown(key)
+            if VERBOSE:
+                print(f"DOWN {key}", flush=True)
+            kb.keyDown(key)
             _pressed.add(key)
         elif not want_down and is_down:
-            pyautogui.keyUp(key)
+            if VERBOSE:
+                print(f"UP   {key}", flush=True)
+            kb.keyUp(key)
             _pressed.discard(key)
 
 
 def release_all():
     with _lock:
         for key in list(_pressed):
-            pyautogui.keyUp(key)
+            kb.keyUp(key)
         _pressed.clear()
 
 
 def parse_data(data):
-    """axis + valor (2 bytes little-endian com sinal) - identico ao seu main.py."""
+    """axis + valor (2 bytes little-endian com sinal) - identico ao main do mouse."""
     axis = data[0]
     value = int.from_bytes(data[1:3], byteorder='little', signed=True)
     return axis, value
