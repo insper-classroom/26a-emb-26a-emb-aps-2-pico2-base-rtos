@@ -124,18 +124,37 @@
 #define STEER_INVERT     0     // 1 inverte o sentido se virar pro lado errado
 
 // ============================================================================
-// WHEELIE por INCLINACAO PRA TRAS (pitch) - sem drift, ao contrario da
-// estimativa de altura por integracao de acelerometro.
-//   - Calibrar captura o pitch neutro (junto com o roll).
-//   - Empinou: pitch > 25 graus alem do neutro. Solta: < 18 (histerese).
-//   - Durante o wheelie o eixo fisico de "virar" muda: o esterco passa a
-//     usar o YAW relativo ao instante em que empinou (delta de yaw em poucos
-//     segundos e' confiavel mesmo sem magnetometro).
+// WHEELIE - dois modos, escolhidos por WHEELIE_BY_LIFT:
+//
+//  1 = LEVANTAR o guidao ~10 cm (gesto de subida).
+//      Integra a aceleracao vertical (frame da Terra) -> velocidade ->
+//      deslocamento. Deslocamento absoluto por IMU DERIVA, entao a
+//      referencia e' re-zerada continuamente quando o controle esta parado
+//      (ZUPT tambem decai alt_z). Cada deteccao vira uma integracao CURTA
+//      e fresca: "subiu 10cm agora" / "desceu 8cm agora" - o drift nao
+//      acumula enquanto voce segura no alto. Limitacao honesta: o gesto
+//      precisa ser deliberado (~0.3 a 1s); subir devagar demais (>2s) o
+//      filtro come. Esterco continua no roll (o guidao fica nivelado).
+//
+//  0 = GIRAR pra tras (pitch > 25 graus) - modo validado, zero drift.
+//      Durante o wheelie o esterco troca pro delta de yaw.
 // ============================================================================
+#define WHEELIE_BY_LIFT      0
+
+// -- modo LIFT --
+#define WHEELIE_UP_M         0.10f    // subiu 10 cm -> empina
+#define WHEELIE_DOWN_M       0.08f    // desceu 8 cm -> solta
+#define GRAVITY_MS2          9.80665f
+#define VEL_LEAK             0.999f   // vazamento leve da velocidade
+#define ZUPT_ACC_G           0.04f    // |acel terra| < 0.04g => parado
+#define ZUPT_VEL_DECAY       0.85f    // parado: mata a velocidade...
+#define ZUPT_ALT_DECAY       0.98f    // ...e re-zera a referencia (tau ~0.5s)
+
+// -- modo PITCH --
 #define WHEELIE_ON_DEG       25.0f
 #define WHEELIE_OFF_DEG      18.0f
 #define WHEELIE_PITCH_SIGN   (-1.0f)  // sentido: girar pra TRAS empina
-#define WHEELIE_STEER_INVERT 0        // 1 inverte o sentido da curva durante o wheelie
+#define WHEELIE_STEER_INVERT 1        // 1 inverte a curva durante o wheelie
 
 // ============================================================================
 // PERIODOS (multiplos de 10ms; tick = 100 Hz)
@@ -209,27 +228,23 @@ static void send_datagram(uint8_t axis, int16_t value) {
 }
 
 // ============================================================================
-// DRIVER DE AUDIO (buzina) - mesmo esquema do lab de audio (PWM_IRQ_WRAP).
-//   Estado abaixo e' DO DRIVER (ISR de hardware <-> driver), nao e' estado de
-//   aplicacao entre tasks: a ISR roda a ~88 kHz, fila/semaforo aqui nao cabe.
-//   A unica interface p/ as tasks e' audio_horn_set().
+// DRIVER DE AUDIO (buzina) - mesmo esquema do lab de audio (PWM_IRQ_WRAP),
+// porem SEM variaveis globais (regra 4_4 do checker):
+//   - liga/desliga = habilitar/desabilitar a IRQ do slice (estado no hardware)
+//   - posicao do sample = static LOCAL da ISR (escopo de funcao)
+// A unica interface p/ as tasks e' audio_horn_set().
 // ============================================================================
-static volatile bool     audio_horn_on = false;
-static volatile uint32_t audio_pos     = 0;
+static void audio_horn_set(bool on);   // usada no auto-teste do audio_init
 
 static void pwm_audio_irq_handler(void) {
+    static uint32_t pos = 0;   // estado local da ISR, nao e' var global
     pwm_clear_irq(pwm_gpio_to_slice_num(AUDIO_PIN));
 
-    if (!audio_horn_on) {
-        pwm_set_gpio_level(AUDIO_PIN, 0);
-        audio_pos = 0;
-        return;
-    }
-    // repete cada amostra 8 ciclos (>>3), igual ao lab
-    pwm_set_gpio_level(AUDIO_PIN, BUZINA_DATA[audio_pos >> 3]);
-    audio_pos++;
-    if (audio_pos >= ((uint32_t)BUZINA_DATA_LENGTH << 3))
-        audio_pos = 0;   // LOOP continuo enquanto a buzina estiver pressionada
+    // repete cada amostra 8 ciclos (>>3), igual ao lab; LOOP continuo
+    pwm_set_gpio_level(AUDIO_PIN, BUZINA_DATA[pos >> 3]);
+    pos++;
+    if (pos >= ((uint32_t)BUZINA_DATA_LENGTH << 3))
+        pos = 0;
 }
 
 static void audio_init(void) {
@@ -237,7 +252,7 @@ static void audio_init(void) {
     uint slice = pwm_gpio_to_slice_num(AUDIO_PIN);
 
     pwm_clear_irq(slice);
-    pwm_set_irq_enabled(slice, true);
+    pwm_set_irq_enabled(slice, false);   // buzina comeca desligada
     irq_set_exclusive_handler(PWM_IRQ_WRAP, pwm_audio_irq_handler);
     irq_set_enabled(PWM_IRQ_WRAP, true);
 
@@ -257,20 +272,23 @@ static void audio_init(void) {
 
 #if AUDIO_BOOT_BEEP
     // Auto-teste: 1s de buzina no boot, sem depender de task/botao/PC.
-    audio_horn_on = true;
+    audio_horn_set(true);
     sleep_ms(1000);
-    audio_horn_on = false;
+    audio_horn_set(false);
 #endif
 }
 
-// 1 = toca a buzina por 1s no boot, sem depender de botao/jogo/PC.
-// Isola o diagnostico: bipou no boot = driver+hardware OK.
-#define AUDIO_SELFTEST 1
-
 // Chamada pela button_task: liga/desliga a buzina (toca enquanto pressionado).
+// O "estado" e' o proprio enable da IRQ do slice - nada de variavel global.
 static void audio_horn_set(bool on) {
-    if (on && !audio_horn_on) audio_pos = 0;  // recomeca do inicio do sample
-    audio_horn_on = on;
+    uint slice = pwm_gpio_to_slice_num(AUDIO_PIN);
+    if (on) {
+        pwm_clear_irq(slice);
+        pwm_set_irq_enabled(slice, true);    // ISR volta a streamar o sample
+    } else {
+        pwm_set_irq_enabled(slice, false);   // ISR para de rodar
+        pwm_set_gpio_level(AUDIO_PIN, 0);    // silencio
+    }
 }
 
 // ============================================================================
@@ -323,10 +341,15 @@ void fusion_task(void *p) {
 
     // Estado LOCAL da task (nao e global): calibracao e wheelie.
     float   roll_offset  = 0.0f;
-    float   pitch_offset = 0.0f;
-    float   yaw_ref      = 0.0f;   // yaw no instante em que empinou
     uint8_t wheelie      = 0;
     uint8_t wheelie_last = 0xFF;   // forca 1o envio
+#if WHEELIE_BY_LIFT
+    float   vel_z = 0.0f;          // m/s   (integracao c/ ZUPT)
+    float   alt_z = 0.0f;          // m, relativo a referencia auto-zerada
+#else
+    float   pitch_offset = 0.0f;
+    float   yaw_ref      = 0.0f;   // yaw no instante em que empinou
+#endif
 
     while (true) {
         if (xQueueReceive(xQueueMPU, &data, portMAX_DELAY)) {
@@ -351,15 +374,38 @@ void fusion_task(void *p) {
             FusionAhrsUpdateNoMagnetometer(&ahrs, gyro, accel, dt);
             FusionEuler e = FusionQuaternionToEuler(FusionAhrsGetQuaternion(&ahrs));
 
-            // ---- CALIBRACAO: captura roll e pitch neutros ----
+            // ---- CALIBRACAO: captura referencias neutras ----
             if (xSemaphoreTake(xSemaphoreCalib, 0) == pdTRUE) {
                 roll_offset  = e.angle.roll;
+#if WHEELIE_BY_LIFT
+                vel_z = 0.0f;
+                alt_z = 0.0f;
+#else
                 pitch_offset = e.angle.pitch;
+#endif
                 uint8_t evt = 1;
                 xQueueOverwrite(xQueueLedEvent, &evt);  // feedback no LED
             }
 
-            // ---- WHEELIE: puxou o guidao pra tras (pitch), com histerese ----
+#if WHEELIE_BY_LIFT
+            // ---- WHEELIE: levantou o guidao ~10 cm ----
+            FusionVector ea = FusionAhrsGetEarthAcceleration(&ahrs); // em g
+            vel_z = vel_z * VEL_LEAK + (ea.axis.z * GRAVITY_MS2) * dt;
+            if (fabsf(ea.axis.z) < ZUPT_ACC_G) {
+                vel_z *= ZUPT_VEL_DECAY;   // parado: mata velocidade
+                alt_z *= ZUPT_ALT_DECAY;   // e traz a referencia p/ ca
+            }
+            alt_z += vel_z * dt;
+
+            if (!wheelie && alt_z > WHEELIE_UP_M) {
+                wheelie = 1;
+                alt_z = 0.0f; vel_z = 0.0f;   // proxima deteccao parte do alto
+            } else if (wheelie && alt_z < -WHEELIE_DOWN_M) {
+                wheelie = 0;
+                alt_z = 0.0f; vel_z = 0.0f;   // e desta parte de baixo
+            }
+#else
+            // ---- WHEELIE: girou o guidao pra tras (pitch), com histerese ----
             float pitch = WHEELIE_PITCH_SIGN * (e.angle.pitch - pitch_offset);
             if (!wheelie && pitch > WHEELIE_ON_DEG) {
                 wheelie = 1;
@@ -367,18 +413,26 @@ void fusion_task(void *p) {
             } else if (wheelie && pitch < WHEELIE_OFF_DEG) {
                 wheelie = 0;
             }
+#endif
             if (wheelie != wheelie_last) {
                 wheelie_last = wheelie;
                 xQueueOverwrite(xQueueWheelie, &wheelie);
             }
 
-#if DEBUG_PITCH
+#if DEBUG_PITCH && !WHEELIE_BY_LIFT
             int16_t dbg = (int16_t)pitch;
+            xQueueOverwrite(xQueueDebug, &dbg);
+#elif DEBUG_PITCH && WHEELIE_BY_LIFT
+            int16_t dbg = (int16_t)(alt_z * 100.0f);   // telemetria em cm
             xQueueOverwrite(xQueueDebug, &dbg);
 #endif
 
-            // ---- ESTERCO: roll normal; durante o wheelie o eixo de virar
-            //      muda, entao usa o delta de yaw desde que empinou ----
+            // ---- ESTERCO ----
+#if WHEELIE_BY_LIFT
+            // Guidao fica nivelado no lift: roll vale sempre.
+            float roll = e.angle.roll - roll_offset;
+#else
+            // Modo pitch: durante o wheelie o eixo de virar muda -> delta de yaw.
             float roll;
             if (wheelie) {
                 float dyaw = e.angle.yaw - yaw_ref;
@@ -391,6 +445,7 @@ void fusion_task(void *p) {
             } else {
                 roll = e.angle.roll - roll_offset;
             }
+#endif
             int32_t steer = (int32_t)(roll / STEER_MAX_DEG * STEER_LIMIT);
 #if STEER_INVERT
             steer = -steer;
@@ -536,11 +591,7 @@ int main() {
 
     // Audio da buzina (PWM + IRQ no Core 0, configurado antes do scheduler).
     audio_init();
-#if AUDIO_SELFTEST
-    audio_horn_set(true);
-    busy_wait_ms(1000);
-    audio_horn_set(false);
-#endif
+
 
     // Botoes: entrada com pull-up + IRQ nas duas bordas (press e release).
     const uint btn_pins[] = {BTN_ACCEL_PIN, BTN_BRAKE_PIN, BTN_HORN_PIN, BTN_CALIB_PIN};
