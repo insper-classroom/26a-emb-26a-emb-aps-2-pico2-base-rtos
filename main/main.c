@@ -68,6 +68,9 @@
 // Audio (buzina) por PWM + IRQ, mesmo esquema do lab de audio.
 #define AUDIO_PIN        17
 #define AUDIO_PWM_WRAP   250   // amostras 0..250 (formato do lab)
+// 1 = toca a buzina por 1s no boot (teste de driver+hardware, antes do RTOS).
+// Bipou no boot = audio OK, problema esta em outro lugar. Volte p/ 0 depois.
+#define AUDIO_BOOT_BEEP  1
 
 // Botoes: ativos em nivel BAIXO (pull-up interno). Pressionado => gpio_get==0.
 #define BTN_ACCEL_PIN  15
@@ -121,18 +124,18 @@
 #define STEER_INVERT     0     // 1 inverte o sentido se virar pro lado errado
 
 // ============================================================================
-// ALTURA / WHEELIE (integracao dupla da aceleracao vertical, frame da Terra)
-//   - Calibrar zera velocidade e altura (e o offset de roll).
-//   - Integracao de acelerometro DERIVA: o leak + ZUPT seguram o erro por
-//     alguns segundos, suficiente p/ o gesto (levantar/segurar/baixar).
-//     Recalibre com o controle PARADO sempre que o wheelie "grudar".
+// WHEELIE por INCLINACAO PRA TRAS (pitch) - sem drift, ao contrario da
+// estimativa de altura por integracao de acelerometro.
+//   - Calibrar captura o pitch neutro (junto com o roll).
+//   - Empinou: pitch > 25 graus alem do neutro. Solta: < 18 (histerese).
+//   - Durante o wheelie o eixo fisico de "virar" muda: o esterco passa a
+//     usar o YAW relativo ao instante em que empinou (delta de yaw em poucos
+//     segundos e' confiavel mesmo sem magnetometro).
 // ============================================================================
-#define WHEELIE_ON_M     0.30f   // subiu mais de 30 cm  -> empinando
-#define WHEELIE_OFF_M    0.28f   // 2 cm de histerese p/ nao tremer no limiar
-#define GRAVITY_MS2      9.80665f
-#define VEL_LEAK         0.995f  // vazamento da velocidade (contem drift)
-#define ZUPT_ACC_G       0.04f   // |acel terra| < 0.04g => considera parado
-#define ZUPT_VEL_DECAY   0.90f   // e amortece a velocidade rapidamente
+#define WHEELIE_ON_DEG       25.0f
+#define WHEELIE_OFF_DEG      18.0f
+#define WHEELIE_PITCH_SIGN   (+1.0f)  // -1.0f se acionar abaixando em vez de levantando
+#define WHEELIE_STEER_INVERT 0        // 1 inverte o sentido da curva durante o wheelie
 
 // ============================================================================
 // PERIODOS (multiplos de 10ms; tick = 100 Hz)
@@ -158,6 +161,7 @@ static QueueHandle_t     xQueueMPU;       // imu_task    -> fusion_task
 static QueueHandle_t     xQueueSteer;     // fusion_task  -> uart_task  (mailbox)
 static QueueHandle_t     xQueueButtons;   // button_task  -> uart_task  (mailbox)
 static QueueHandle_t     xQueueWheelie;   // fusion_task  -> uart_task  (mailbox)
+static QueueHandle_t     xQueueDebug;     // fusion_task  -> uart_task  (mailbox, so debug)
 static QueueHandle_t     xQueueLedEvent;  // fusion_task  -> led_task   (mailbox)
 static SemaphoreHandle_t xSemaphoreBtn;   // ISR          -> button_task
 static SemaphoreHandle_t xSemaphoreCalib; // button_task  -> fusion_task
@@ -250,6 +254,13 @@ static void audio_init(void) {
     pwm_init(slice, &config, true);
 
     pwm_set_gpio_level(AUDIO_PIN, 0);
+
+#if AUDIO_BOOT_BEEP
+    // Auto-teste: 1s de buzina no boot, sem depender de task/botao/PC.
+    audio_horn_on = true;
+    sleep_ms(1000);
+    audio_horn_on = false;
+#endif
 }
 
 // Chamada pela button_task: liga/desliga a buzina (toca enquanto pressionado).
@@ -306,10 +317,10 @@ void fusion_task(void *p) {
     uint64_t last_ts_us = 0;
     bool first_dt = true;
 
-    // Estado LOCAL da task (nao e global): calibracao e integracao de altura.
+    // Estado LOCAL da task (nao e global): calibracao e wheelie.
     float   roll_offset  = 0.0f;
-    float   vel_z        = 0.0f;   // m/s
-    float   alt_z        = 0.0f;   // m, relativo ao ponto de calibracao
+    float   pitch_offset = 0.0f;
+    float   yaw_ref      = 0.0f;   // yaw no instante em que empinou
     uint8_t wheelie      = 0;
     uint8_t wheelie_last = 0xFF;   // forca 1o envio
 
@@ -336,30 +347,46 @@ void fusion_task(void *p) {
             FusionAhrsUpdateNoMagnetometer(&ahrs, gyro, accel, dt);
             FusionEuler e = FusionQuaternionToEuler(FusionAhrsGetQuaternion(&ahrs));
 
-            // ---- ALTURA: acel linear no frame da Terra (gravidade removida) ----
-            FusionVector ea = FusionAhrsGetEarthAcceleration(&ahrs);  // em g
-            vel_z = vel_z * VEL_LEAK + (ea.axis.z * GRAVITY_MS2) * dt;
-            if (fabsf(ea.axis.z) < ZUPT_ACC_G) vel_z *= ZUPT_VEL_DECAY;  // ZUPT
-            alt_z += vel_z * dt;
-
-            // ---- CALIBRACAO (botao GP9): zera inclinacao e altura ----
+            // ---- CALIBRACAO: captura roll e pitch neutros ----
             if (xSemaphoreTake(xSemaphoreCalib, 0) == pdTRUE) {
-                roll_offset = e.angle.roll;
-                vel_z = 0.0f;
-                alt_z = 0.0f;
+                roll_offset  = e.angle.roll;
+                pitch_offset = e.angle.pitch;
                 uint8_t evt = 1;
-                xQueueOverwrite(xQueueLedEvent, &evt);  // feedback azul no LED
+                xQueueOverwrite(xQueueLedEvent, &evt);  // feedback no LED
             }
 
-            // ---- WHEELIE por altura, com histerese ----
-            if      (alt_z > WHEELIE_ON_M)  wheelie = 1;
-            else if (alt_z < WHEELIE_OFF_M) wheelie = 0;
+            // ---- WHEELIE: puxou o guidao pra tras (pitch), com histerese ----
+            float pitch = WHEELIE_PITCH_SIGN * (e.angle.pitch - pitch_offset);
+            if (!wheelie && pitch > WHEELIE_ON_DEG) {
+                wheelie = 1;
+                yaw_ref = e.angle.yaw;   // referencia p/ estercar durante o wheelie
+            } else if (wheelie && pitch < WHEELIE_OFF_DEG) {
+                wheelie = 0;
+            }
             if (wheelie != wheelie_last) {
                 wheelie_last = wheelie;
                 xQueueOverwrite(xQueueWheelie, &wheelie);
             }
 
-            float roll = e.angle.roll - roll_offset;
+#if DEBUG_PITCH
+            int16_t dbg = (int16_t)pitch;
+            xQueueOverwrite(xQueueDebug, &dbg);
+#endif
+
+            // ---- ESTERCO: roll normal; durante o wheelie o eixo de virar
+            //      muda, entao usa o delta de yaw desde que empinou ----
+            float roll;
+            if (wheelie) {
+                float dyaw = e.angle.yaw - yaw_ref;
+                if (dyaw >  180.0f) dyaw -= 360.0f;   // wrap -180..180
+                if (dyaw < -180.0f) dyaw += 360.0f;
+#if WHEELIE_STEER_INVERT
+                dyaw = -dyaw;
+#endif
+                roll = dyaw;
+            } else {
+                roll = e.angle.roll - roll_offset;
+            }
             int32_t steer = (int32_t)(roll / STEER_MAX_DEG * STEER_LIMIT);
 #if STEER_INVERT
             steer = -steer;
@@ -428,6 +455,11 @@ void uart_task(void *p) {
 
         send_datagram(AXIS_STEER,   steer);
         send_datagram(AXIS_BUTTONS, (int16_t)mask);
+#if DEBUG_PITCH
+        int16_t dbg = 0;
+        xQueuePeek(xQueueDebug, &dbg, 0);
+        send_datagram(AXIS_DEBUG, dbg);
+#endif
 
         gpio_put(UART_TASK_PIN, 0);
         vTaskDelayUntil(&xLastWake, xPeriod);
@@ -519,6 +551,7 @@ int main() {
     xQueueSteer    = xQueueCreate(1,  sizeof(int16_t));    // mailbox
     xQueueButtons  = xQueueCreate(1,  sizeof(uint16_t));   // mailbox
     xQueueWheelie  = xQueueCreate(1,  sizeof(uint8_t));    // mailbox
+    xQueueDebug    = xQueueCreate(1,  sizeof(int16_t));    // mailbox (debug)
     xQueueLedEvent = xQueueCreate(1,  sizeof(uint8_t));    // mailbox
     xSemaphoreBtn   = xSemaphoreCreateBinary();
     xSemaphoreCalib = xSemaphoreCreateBinary();
