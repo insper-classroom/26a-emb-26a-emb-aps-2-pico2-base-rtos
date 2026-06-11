@@ -134,7 +134,7 @@
 // ============================================================================
 #define WHEELIE_ON_DEG       25.0f
 #define WHEELIE_OFF_DEG      18.0f
-#define WHEELIE_PITCH_SIGN   (+1.0f)  // -1.0f se acionar abaixando em vez de levantando
+#define WHEELIE_PITCH_SIGN   (-1.0f)  // sentido: girar pra TRAS empina
 #define WHEELIE_STEER_INVERT 0        // 1 inverte o sentido da curva durante o wheelie
 
 // ============================================================================
@@ -262,6 +262,10 @@ static void audio_init(void) {
     audio_horn_on = false;
 #endif
 }
+
+// 1 = toca a buzina por 1s no boot, sem depender de botao/jogo/PC.
+// Isola o diagnostico: bipou no boot = driver+hardware OK.
+#define AUDIO_SELFTEST 1
 
 // Chamada pela button_task: liga/desliga a buzina (toca enquanto pressionado).
 static void audio_horn_set(bool on) {
@@ -532,6 +536,11 @@ int main() {
 
     // Audio da buzina (PWM + IRQ no Core 0, configurado antes do scheduler).
     audio_init();
+#if AUDIO_SELFTEST
+    audio_horn_set(true);
+    busy_wait_ms(1000);
+    audio_horn_set(false);
+#endif
 
     // Botoes: entrada com pull-up + IRQ nas duas bordas (press e release).
     const uint btn_pins[] = {BTN_ACCEL_PIN, BTN_BRAKE_PIN, BTN_HORN_PIN, BTN_CALIB_PIN};
