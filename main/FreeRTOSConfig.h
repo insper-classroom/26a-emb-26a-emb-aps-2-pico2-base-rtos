@@ -1,5 +1,7 @@
 #ifndef FREERTOS_CONFIG_H
 #define FREERTOS_CONFIG_H
+#define configUSE_CORE_AFFINITY          1
+#define configRUN_MULTIPLE_PRIORITIES    1
 
 /*
  * FreeRTOS V202111.00
